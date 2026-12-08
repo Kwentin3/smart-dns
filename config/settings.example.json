@@ -6,6 +6,8 @@
   "admin_password_hash": "replace-with-a-native-bcrypt-password-hash",
   "own_zones": ["example.net"],
   "own_public_ipv4": [],
+  "origin_ipv6_domains": [],
+  "own_public_ipv6": [],
   "upstream_dns": ["https://dns.quad9.net/dns-query"],
   "bootstrap_dns": ["9.9.9.9"]
 }

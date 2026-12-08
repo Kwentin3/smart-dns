@@ -19,6 +19,7 @@ DENIED_ORIGIN_V4 = (
     "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
     "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "168.63.129.16/32",
 )
+DENIED_ORIGIN_V6 = ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")
 
 
 def hostname(value):
@@ -162,6 +163,36 @@ def compile_config(rules, settings, origins=None):
     wire_scope = {"domains": domains, "domain_suffixes": suffixes}
     relay_ip = str(ipaddress.IPv4Address(settings["relay_ipv4"]))
     dynamic_origin = "origin_dns" in settings
+    ipv6_domains = settings.get("origin_ipv6_domains", [])
+    if (not isinstance(ipv6_domains, list) or any(not isinstance(name, str) for name in ipv6_domains) or
+            ipv6_domains != sorted(set(ipv6_domains)) or len(ipv6_domains) > limit):
+        raise ValueError("origin_ipv6_domains requires unique sorted exact names")
+    own_ipv6, active_ipv6_domains = [], []
+    if ipv6_domains:
+        if not dynamic_origin:
+            raise ValueError("IPv6 origin selection requires dynamic origin DNS")
+        for name in ipv6_domains:
+            hostname(name)
+            if any(name == root or name.endswith("." + root) for root in protected):
+                raise ValueError("IPv6 origin selection cannot target an own domain")
+            admitted = name in domains or any(name == root or name.endswith("." + root) for root in suffixes)
+            # Family preferences never grant admission. Keep inactive names
+            # dormant so ordinary service OFF/exclude operations still compile.
+            if (admitted and name not in exact_exceptions and
+                    not any(name == root or name.endswith("." + root) for root in blocked)):
+                active_ipv6_domains.append(name)
+        own_ipv6 = settings.get("own_public_ipv6")
+        if (not isinstance(own_ipv6, list) or not own_ipv6 or
+                any(not isinstance(value, str) for value in own_ipv6) or
+                len(own_ipv6) != len(set(own_ipv6)) or len(own_ipv6) > limit):
+            raise ValueError("IPv6 origins require unique explicit own_public_ipv6 addresses")
+        for value in own_ipv6:
+            address = ipaddress.ip_address(value)
+            if (address.version != 6 or value != str(address) or not address.is_global or
+                    address not in ipaddress.IPv6Network("2000::/3") or
+                    any(address in ipaddress.IPv6Network(network) for network in DENIED_ORIGIN_V6)):
+                raise ValueError("own_public_ipv6 requires canonical public native IPv6 addresses")
+        own_ipv6 = sorted(own_ipv6)
     if suffixes and not dynamic_origin:
         raise ValueError("suffix routing requires independent dynamic origin DNS")
     origins = {} if origins is None else origins
@@ -202,8 +233,12 @@ def compile_config(rules, settings, origins=None):
         fingerprint_inputs["policy_exclusions"] = {"domains": exact_exceptions, "domain_suffixes": zone_exceptions}
         fingerprint_inputs["wire_scope"] = wire_scope
     if dynamic_origin:
-        fingerprint_inputs.update(origin_mode="dynamic-ipv4", origin_dns=origin_dns,
+        fingerprint_inputs.update(origin_mode="dynamic-ipv4-selected-ipv6" if ipv6_domains else "dynamic-ipv4", origin_dns=origin_dns,
                                   denied_v4=list(DENIED_ORIGIN_V4) + sorted(forbidden_ips))
+    if ipv6_domains:
+        fingerprint_inputs.update(origin_ipv6_domains=ipv6_domains, own_public_ipv6=own_ipv6,
+                                  active_ipv6_domains=active_ipv6_domains,
+                                  allowed_v6="2000::/3", denied_v6=list(DENIED_ORIGIN_V6))
     fingerprint = hashlib.sha256(json.dumps(fingerprint_inputs, sort_keys=True).encode()).hexdigest()
     user_rules = []
     for d in domains:
@@ -240,7 +275,7 @@ def compile_config(rules, settings, origins=None):
         agh["dns"]["serve_plain_dns"] = False
     hap = [f"# rule snapshot {fingerprint}", "global", "  log stdout format raw local0", "  maxconn 256"]
     if dynamic_origin:
-        hap += ["  dns-accept-family ipv4"]
+        hap += ["  dns-accept-family " + ("ipv4,ipv6" if ipv6_domains else "ipv4")]
     hap += ["defaults", "  mode tcp", "  log global", "  option tcplog", "  timeout connect 5s", "  timeout client 60s", "  timeout server 60s", "frontend tls_relay", "  bind :8443", "  tcp-request inspect-delay 5s"]
     # Repeated declarations of one native ACL are OR alternatives. Keep the
     # guard constant-sized: one reference per domain exceeds HA's word limit.
@@ -261,6 +296,18 @@ def compile_config(rules, settings, origins=None):
             hap += ["  tcp-request content reject unless { req.ssl_hello_type 1 }"]
         hap += ["  tcp-request content reject if { req.ssl_hello_type 1 } !policy_allowed"]
         if dynamic_origin:
+            if active_ipv6_domains:
+                for name in active_ipv6_domains:
+                    hap += [f"  acl ipv6_selected req.ssl_sni,lower -m str {name}"]
+                hap += ["  tcp-request content set-var(sess.host) req.ssl_sni,lower if ipv6_selected",
+                        "  tcp-request content do-resolve(sess.ip6,origin_dns,ipv6) var(sess.host) if ipv6_selected",
+                        "  tcp-request content reject if ipv6_selected !{ var(sess.ip6) -m found }",
+                        "  tcp-request content reject if ipv6_selected !{ var(sess.ip6) -m ip 2000::/3 }"]
+                for network in (*DENIED_ORIGIN_V6, *own_ipv6):
+                    hap += [f"  tcp-request content reject if ipv6_selected {{ var(sess.ip6) -m ip {network} }}"]
+                hap += ["  tcp-request content set-dst var(sess.ip6) if ipv6_selected",
+                        "  tcp-request content set-dst-port int(443) if ipv6_selected",
+                        "  tcp-request content accept if ipv6_selected"]
             hap += ["  tcp-request content set-var(sess.host) req.ssl_sni,lower",
                     "  tcp-request content do-resolve(sess.ip,origin_dns,ipv4) var(sess.host)",
                     "  tcp-request content reject unless { var(sess.ip) -m found }",
@@ -337,6 +384,16 @@ def compile_config(rules, settings, origins=None):
         services["relay"]["networks"] = ["default", "dns"]
         services["relay"]["ports"].append("127.0.0.1:1853:8853")
     artifacts = {"agh-conf/AdGuardHome.yaml": agh, "haproxy.cfg": "\n".join(hap) + "\n", "compose.lab.json": {"services": services, "networks": {"default": {}, "dns": {}}}, "snapshot.json": {"status": "candidate-not-applied", "sha256": fingerprint, "domains": desired_domains, "desired_services": rules.get("service_states", []), "excluded_domains": rules.get("excluded_domains", {}), "origins": origins, "images": IMAGES}}
+    if ipv6_domains:
+        services["relay"]["networks"] = [*services["relay"].get("networks", ["default"]), "ipv6"]
+        artifacts["compose.lab.json"]["networks"]["ipv6"] = {
+            "name": "smart-dns_ipv6", "enable_ipv6": True, "enable_ipv4": False,
+            "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv6": "nat",
+                            "com.docker.network.bridge.enable_ip_masquerade": "true"},
+            "ipam": {"config": [{"subnet": "fd7c:8a40:53::/64", "gateway": "fd7c:8a40:53::1"}]}}
+        artifacts["snapshot.json"].update(origin_ipv6_domains=ipv6_domains, own_public_ipv6=own_ipv6,
+                                           active_ipv6_domains=active_ipv6_domains,
+                                           allowed_v6="2000::/3", denied_v6=list(DENIED_ORIGIN_V6))
     if "domain_suffixes" in rules or zone_exceptions or exact_exceptions or domains != desired_domains or suffixes != desired_suffixes:
         artifacts["snapshot.json"].update(domain_suffixes=desired_suffixes, wire_scope=wire_scope,
             policy_exclusions={"domains": exact_exceptions, "domain_suffixes": zone_exceptions})
@@ -348,7 +405,7 @@ def compile_config(rules, settings, origins=None):
     if dynamic_origin:
         artifacts["denied-v4.txt"] = "\n".join(dict.fromkeys([*DENIED_ORIGIN_V4, *(address + "/32" for address in sorted(forbidden_ips))])) + "\n"
         services["relay"]["volumes"].append("./denied-v4.txt:/usr/local/etc/haproxy/denied-v4.txt:ro")
-        artifacts["snapshot.json"].update(origin_mode="dynamic-ipv4", origin_dns=origin_dns)
+        artifacts["snapshot.json"].update(origin_mode="dynamic-ipv4-selected-ipv6" if ipv6_domains else "dynamic-ipv4", origin_dns=origin_dns)
     artifacts["snapshot.json"]["relay_files_sha256"] = {
         name: hashlib.sha256(artifacts[name].encode()).hexdigest()
         for name in ("haproxy.cfg", "denied-v4.txt") if name in artifacts}
@@ -375,12 +432,16 @@ def compile_production(rules, settings, origins=None):
         raise ValueError("production pilot requires native DoT certificate settings")
     artifacts = compile_config(rules, settings, origins)
     compose = artifacts.pop("compose.lab.json")
+    ipv6_network = compose["networks"].get("ipv6")
     compose["services"] = {name: service for name, service in compose["services"].items() if name in ("dns", "relay")}
     compose["networks"] = {"dns": {"name": "smart-dns_dns"}, "edge": {"external": True, "name": "edge"}}
     dns, relay = compose["services"]["dns"], compose["services"]["relay"]
     dns.update(user="65532:65532", ports=["127.0.0.1:13000:3000"],
                tmpfs=["/opt/adguardhome/work:uid=65532,gid=65532,mode=0700"])
     relay.update(networks=["edge", "dns"], ports=["0.0.0.0:853:8853"])
+    if ipv6_network is not None:
+        compose["networks"]["ipv6"] = ipv6_network
+        relay["networks"].append("ipv6")
     for service in (dns, relay):
         service["restart"] = "unless-stopped"
         service["labels"].pop("smart-dns.lab")
