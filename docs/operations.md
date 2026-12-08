@@ -13,9 +13,10 @@
 С **2026-12-08** добавлен узкий IPv6-выход Gemini; его настройки и контракт
 приведены ниже. Исторические числа
 остальных проверок относятся к дате соответствующего отчёта.
-Optional native proxy egress подготовлен как кандидат; его постоянный маршрут
-на этой стадии ещё не принят в production. Успешная отдельная проверка внешнего
-proxy не заменяет приёмку интеграции через обычный DNS/Traefik/relay-путь.
+**2026-12-08** включён native HTTP CONNECT egress для трёх имён Gemini/Google.
+Штатный `apply` и `status` прошли; публичный TLS через Traefik/relay и соединения
+relay → GOST → внешний proxy подтверждены. Проверка чата под аккаунтом
+пользователя пока ожидается; техническая приёмка не доказывает её успех.
 
 ## Что работает и кому принадлежит
 
@@ -52,7 +53,7 @@ DNS/TLS-проверка не доказывает полную функцию �
 | Приватная история политики, Git **2.30.2** | `policy_git.directory`: `/opt/smart-dns/.local/policy/rules`; отслеживаются только `pilot.json`, `registry.json`, `sources.json`. Remote/branch и author identity — native `.git/config`; выделенный SSH profile/key принадлежат service account и находятся вне Git |
 | AGH **0.107.80** | Writable `/opt/smart-dns/runtime/agh-conf/AdGuardHome.yaml`: актуальные клиенты/отзывы, admin, effective rules; bootstrap `settings.client_ids` не заменяет этот owner. Work directory — tmpfs, durable history там нет; query log/statistics отключены |
 | HAProxy **3.2.26-alpine** | Actual generation из `smart-dns status`: её `compose.production.json`, `haproxy.cfg`, `denied-v4.txt`, `snapshot.json` и `inputs/`. Relay работает из архива product-releases, AGH — из `/opt/smart-dns/runtime/compose.production.json`; это разные действующие Compose paths |
-| GOST **3.3.3**, optional candidate | Compiler-owned `gost.json` в принятом bundle; upstream metadata — private settings `origin_proxy`. Credentials — отдельный root-owned `0600` файл `auth_file`, вне Git и архивов поколений. Наличие кода/lock не доказывает deployment |
+| GOST **3.3.3**, opt-in включён для Gemini | Compiler-owned `gost.json` в принятом bundle; upstream metadata — private settings `origin_proxy`. Credentials — отдельный root-owned `0600` файл `auth_file`, вне Git и архивов поколений |
 | Общий Traefik **3.6.25** | Native platform Compose `/opt/platform/traefik/compose.platform-edge.yml` с ingress overlay и `/opt/smart-dns/runtime/edge.override.json`. Полный текущий набор `-f` брать из container labels, включая env и внешние сети; не запускать по одному base-файлу |
 | AGH TLS / Certbot **1.12.0** | `/opt/smart-dns/tls`; соответствующая lineage в `/etc/letsencrypt/{live,archive,renewal,accounts}`. Пароль admin — manifest `admin_password_file`, сейчас `/opt/smart-dns/runtime/admin-password`; не выводить его в терминал/отчёт |
 | acme-dns **2.0.2**, client **0.3** | Unit `smart-dns-acme.service`; config `/etc/smart-dns/acme-dns.cfg`; SQLite `/var/lib/smart-dns-acme/acme-dns.db`; отдельные credentials `/etc/acmedns/clientstorage.json`; binaries `/usr/local/lib/smart-dns-acme/`. Registration штатно закрыта, API только loopback |
@@ -210,6 +211,19 @@ certificate и Gemini через обычный пользовательский
 Policy rollback не возвращает settings/upstream. Существующие
 `origin_ipv6_domains`/`own_public_ipv6` сохранять; общий IPv6/fallback из
 [#28](https://github.com/Kwentin3/smart-dns/issues/28) в этот срез не входит.
+
+Техническая приёмка **2026-12-08**, [PR #29](https://github.com/Kwentin3/smart-dns/pull/29):
+установлен source `b8793d2`, CLI и refresh используют его. Все 203 offline tests
+и обе проверки GitHub CI прошли. Native `smart-dns apply` сохранил identity GOST,
+его config и выбранный охват; итоговый `status` — `matches`, policy Git — `synced`.
+Все 24 защищённых контейнера, admission и service rules сохранены.
+Публичный TLS трёх имён и живые соединения HAProxy → GOST → заданный upstream
+подтверждены. С клиентской Windows-машины проверены ответы private DoH, затем
+TLS через полученный relay IP: Gemini HTTP200, accounts302, корневой waa-pa404;
+контрольный RealityScan HTTP200. Это техническая проверка маршрута, не API waa-pa
+и не отправка сообщения под аккаунтом. Системный resolver этой машины во время
+приёмки обходил Smart DNS; проверка аккаунта с включённым нашим DNS ожидается.
+Private evidence и согласованные rollback assets сохранены у оператора.
 
 Native источники: [SNI handler](https://gost.run/en/tutorials/protocols/sni/),
 [HTTP connector](https://gost.run/en/reference/connectors/http/),
@@ -453,7 +467,7 @@ RPO/RTO не измерены. Следующий отдельный шаг — 
 
 | Часть согласованной копии | Что обязательно сохранить |
 | --- | --- |
-| Smart DNS | Deployment manifest и все canonical inputs; actual native AGH config/ACL/admin и действительно persistent state; admin password file; текущий и прежний source releases с locks, shortcut, units/timer, actual generated bundles/receipts, runtime Compose и edge override |
+| Smart DNS | Deployment manifest и все canonical inputs; actual native AGH config/ACL/admin и действительно persistent state; admin password file; отдельный proxy auth_file с root-only правами; текущий и прежний source releases с locks, shortcut, units/timer, actual generated bundles/receipts, runtime Compose и edge override |
 | Сертификаты | AGH TLS pair; своя Certbot renewal config, live symlinks **с целями archive**, связанный CA account/private key, auth/deploy hooks и используемые source/binaries. Чужие lineages и Traefik ACME storage — у platform owner; согласовать их совместное восстановление, не считать AGH TLS их заменой |
 | Challenge service | Согласованные SQLite DB (со связанными файлами при наличии), clientstorage, server config и units, pinned binaries/locks. Снять cold copy при остановке только challenge service в согласованном окне либо проверенным native SQLite backup; не копировать live DB произвольно. Certbot не должен одновременно выполнять challenge |
 | Метаданные и внешние доступы | Права/UID/GID, symlinks, хеши/версия/время копии; SSH keys/trust и доступ к независимому хранилищу, VPS/provider/DNS-panel account; приватные A/wildcard A/NS/CNAME/delegation records, адреса, platform Compose/env/network/ACME baseline. Наличие этих доступов у следующего оператора **НЕ ПРОВЕРЕНО** |
