@@ -12,7 +12,7 @@
   "origin_proxy": {
     "host": "proxy.example.org",
     "port": 3128,
-    "protocol": "http",
+    "protocol": "socks5",
     "auth_file": "/opt/smart-dns/.local/secrets/origin-proxy.auth"
   },
   "upstream_dns": ["https://dns.quad9.net/dns-query"],

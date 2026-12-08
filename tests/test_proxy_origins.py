@@ -124,6 +124,20 @@ class ProxyOriginTests(unittest.TestCase):
         tls_node = https["gost.json"]["chains"][0]["hops"][0]["nodes"][0]
         self.assertEqual(tls_node["dialer"], {"type": "tls", "tls": {"secure": True, "serverName": "proxy.provider.test"}})
 
+    def test_socks5_uses_native_authenticated_connector_without_changing_relay_or_compose(self):
+        baseline = self.compile()
+        socks = self.compile(dict(self.settings, origin_proxy={**self.settings["origin_proxy"], "protocol": "socks5"}))
+        node = socks["gost.json"]["chains"][0]["hops"][0]["nodes"][0]
+        self.assertEqual(node["connector"], {"type": "socks5", "auth": {"file": "/run/secrets/proxy-auth"},
+                                             "metadata": {"notls": True}})
+        self.assertEqual(node["dialer"], {"type": "tcp"})
+        self.assertEqual(socks["gost.json"]["services"], baseline["gost.json"]["services"])
+        self.assertEqual(socks["gost.json"]["bypasses"], baseline["gost.json"]["bypasses"])
+        self.assertEqual(socks["compose.lab.json"], baseline["compose.lab.json"])
+        self.assertEqual(socks["haproxy.cfg"].splitlines()[1:], baseline["haproxy.cfg"].splitlines()[1:])
+        self.assertEqual(socks["snapshot.json"]["active_ipv6_domains"], [])
+        self.assertNotEqual(socks["snapshot.json"]["proxy_files_sha256"], baseline["snapshot.json"]["proxy_files_sha256"])
+
     def test_generated_file_hash_and_generation_bind_nonsecret_upstream_and_selector(self):
         result = self.compile()
         with tempfile.TemporaryDirectory() as temporary:
