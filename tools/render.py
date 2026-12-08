@@ -205,8 +205,8 @@ def compile_config(rules, settings, origins=None):
             if host in ({relay_ip} | set(settings.get("own_public_ipv4", []))) or any(
                     ipaddress.IPv4Address(host) in ipaddress.IPv4Network(network) for network in DENIED_ORIGIN_V4):
                 raise ValueError("proxy host cannot target own ingress or infrastructure")
-        if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("http", "https"):
-            raise ValueError("proxy requires an explicit port and http or https protocol")
+        if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("http", "https", "socks5"):
+            raise ValueError("proxy requires an explicit port and http, https or socks5 protocol")
         if (not isinstance(auth_file, str) or any(char in auth_file for char in (":", "\n", "\r", "\0", "\\", "$")) or
                 not PurePosixPath(auth_file).is_absolute() or ".local" not in PurePosixPath(auth_file).parts or
                 ".." in PurePosixPath(auth_file).parts or str(PurePosixPath(auth_file)) != auth_file or
@@ -448,6 +448,10 @@ def compile_config(rules, settings, origins=None):
         dialer = {"type": "tls" if proxy["protocol"] == "https" else "tcp"}
         if proxy["protocol"] == "https":
             dialer["tls"] = {"secure": True, "serverName": proxy["host"]}
+        connector = {"type": "socks5" if proxy["protocol"] == "socks5" else "http",
+                     "auth": {"file": "/run/secrets/proxy-auth"}}
+        if proxy["protocol"] == "socks5":
+            connector["metadata"] = {"notls": True}
         artifacts["gost.json"] = {
             "log": {"level": "warn"},
             "services": [{"name": "origin-proxy", "addr": ":9443", "bypass": "selected-origins",
@@ -455,8 +459,7 @@ def compile_config(rules, settings, origins=None):
             "bypasses": [{"name": "selected-origins", "whitelist": True,
                           "matchers": [name + ":443" for name in proxy_domains]}],
             "chains": [{"name": "upstream", "hops": [{"name": "proxy", "nodes": [{"name": "endpoint",
-                "addr": proxy["host"] + ":" + str(proxy["port"]), "connector": {"type": "http",
-                    "auth": {"file": "/run/secrets/proxy-auth"}},
+                "addr": proxy["host"] + ":" + str(proxy["port"]), "connector": connector,
                 "dialer": dialer}]}]}]}
         artifacts["snapshot.json"].update(origin_proxy_domains=proxy_domains, active_proxy_domains=active_proxy_domains,
                                            origin_proxy=proxy, proxy_files_sha256={"gost.json": hashlib.sha256(

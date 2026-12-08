@@ -145,7 +145,7 @@ policy rollback не отключает эту сеть и не меняет ori
   "origin_proxy": {
     "host": "proxy.example.org",
     "port": 3128,
-    "protocol": "http",
+    "protocol": "socks5",
     "auth_file": "/opt/smart-dns/.local/secrets/origin-proxy.auth"
   }
 }
@@ -156,9 +156,15 @@ policy rollback не отключает эту сеть и не меняет ori
 новых разрешений каталогу. HAProxy сначала проверяет TLS/SNI, admission и
 исключения, затем выбирает активное пересечение proxy-списка с wire policy.
 Для этих имён native SNI handler GOST получает исходный ClientHello, создаёт
-HTTP CONNECT через заданный upstream и передаёт Google TLS без MITM. Прямое
+HTTP CONNECT или SOCKS5 CONNECT через заданный upstream и передаёт Google TLS без MITM. Прямое
 разрешение origin и `set-dst` этого маршрута не выполняются; при отказе proxy
 соединение завершается, прямого IPv6/IPv4 fallback нет.
+
+`protocol: socks5` выбирает штатный SOCKS5 connector с TCP dialer и native
+`metadata.notls: true` для стандартного endpoint провайдера. Это отключает
+расширение согласования внешнего TLS у GOST; Google TLS остаётся сквозным.
+SNI handler передаёт исходное имя Google в SOCKS5 CONNECT, его разрешает proxy.
+Новые процессы, сети и отдельный resolver для этого режима не нужны.
 
 `protocol: http` означает CONNECT по TCP к внешнему proxy; этот транспорт
 разрешён пользователем. Google TLS остаётся сквозным, но CONNECT-имя и
@@ -170,7 +176,7 @@ dialer с `secure: true` и проверкой имени `host`. Нельзя �
 не является доказательством его DNS/egress-политики.
 
 Генератор — единственный владелец финального `gost.json`: SNI handler, один
-CONNECT hop, service-level whitelist настроенных имён только на `:443` и
+proxy hop, service-level whitelist настроенных имён только на `:443` и
 ссылка `connector.auth.file: /run/secrets/proxy-auth`. Отдельной редактируемой
 копии policy в приватном GOST-config нет. Не переносить whitelist на hop/node:
 там несовпадение может сократить chain вместо отказа. `snapshot.json` содержит
@@ -242,6 +248,7 @@ Private evidence и согласованные rollback assets сохранен�
 
 Native источники: [SNI handler](https://gost.run/en/tutorials/protocols/sni/),
 [HTTP connector](https://gost.run/en/reference/connectors/http/),
+[SOCKS5 connector](https://gost.run/en/reference/connectors/socks5/),
 [auth.file](https://gost.run/en/concepts/auth/#loading-from-file),
 [TLS verification](https://gost.run/en/tutorials/tls/#client-settings),
 [service-level whitelist](https://gost.run/en/concepts/bypass/#service-level-bypass).
