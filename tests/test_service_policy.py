@@ -104,6 +104,16 @@ class ServicePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "native renderer"):
             self.validate(settings=settings)
 
+    def test_relay_wide_proxy_preserves_connector_during_native_service_toggle(self):
+        settings = dict(self.proxy_bundles(), origin_proxy_all=True)
+        self.accepted = self.bundle("all-proxy-accepted", self.catalog, settings)
+        self.candidate = self.bundle("all-proxy-candidate", self.changed, settings)
+        old, new, old_compose, new_compose = self.validate(settings=settings)
+        self.assertEqual(old["active_proxy_domains"], ["chatgpt.com", "claude.ai"])
+        self.assertEqual(new["active_proxy_domains"], ["claude.ai"])
+        self.assertEqual(old["proxy_files_sha256"], new["proxy_files_sha256"])
+        self.assertEqual(old_compose["services"]["proxy"], new_compose["services"]["proxy"])
+
     def test_proxy_transport_changes_require_explicit_component_cutover(self):
         settings = self.proxy_bundles()
         settings["origin_proxy"]["port"] = 8081
