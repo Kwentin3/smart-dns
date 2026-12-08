@@ -241,6 +241,23 @@ RealityScan HTTP200; Google TLS проверен. Это не проверка A
 телефонным SOCKS5-клиентом и другими VPN; продуктовая приёмка остаётся незавершённой.
 Private evidence и согласованные rollback assets сохранены у оператора.
 
+Для ограниченного эксперимента `origin_proxy_all: true` направляет через тот же
+proxy весь website TLS/SNI, уже допущенный каталогом релея, включая suffix.
+Проверки ClientHello, разрешённых имён, исключений и собственных зон остаются
+у HAProxy; DNS-правила, Traefik labels и scope каталога не расширяются. Прямого
+fallback нет. DNS/DoT, прочий трафик VPS и домены мимо Smart DNS этим не охвачены.
+Внутренний GOST допускает `*:443` только за HAProxy и на прежней приватной сети,
+без публичного listener. Это сохраняет одного владельца admission и неизменный
+config коннектора при обычных ON/OFF/exclude/apply; каталог не копируется в GOST.
+`snapshot.json` показывает флаг и effective exact/suffix scope проксирования.
+По умолчанию флаг отсутствует или `false`, прежние артефакты не меняются;
+список `origin_proxy_domains` сохраняется для возврата выбранных имён.
+Переключение режима требует native component cutover, как смена transport.
+Временный rollout должен иметь rollback: private inputs/source/bundle,
+guard от параллельных изменений и native systemd timer. Во время короткого
+эксперимента refresh timer можно остановить с обязательным возвратом после отката.
+Успех проверять отправкой сообщения, а не HTTP200 стартовой страницы.
+
 Native источники: [SNI handler](https://gost.run/en/tutorials/protocols/sni/),
 [HTTP connector](https://gost.run/en/reference/connectors/http/),
 [SOCKS5 connector](https://gost.run/en/reference/connectors/socks5/),

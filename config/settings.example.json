@@ -9,6 +9,7 @@
   "origin_ipv6_domains": [],
   "own_public_ipv6": [],
   "origin_proxy_domains": [],
+  "origin_proxy_all": false,
   "origin_proxy": {
     "host": "proxy.example.org",
     "port": 3128,

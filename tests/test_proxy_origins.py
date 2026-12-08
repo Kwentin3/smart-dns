@@ -138,6 +138,58 @@ class ProxyOriginTests(unittest.TestCase):
         self.assertEqual(socks["snapshot.json"]["active_ipv6_domains"], [])
         self.assertNotEqual(socks["snapshot.json"]["proxy_files_sha256"], baseline["snapshot.json"]["proxy_files_sha256"])
 
+    def test_relay_wide_proxy_reuses_admission_and_preserves_dns_exclusions_and_topology(self):
+        rules = {"domains": ["chatgpt.com", "gemini.google.com"], "domain_suffixes": ["example.org"],
+                 "excluded_zones": ["blocked.example.org"], "excluded_domains": {"assets.example.org": "Keep direct"}}
+        settings = dict(self.settings, own_zones=["internal.example.org"])
+        selected = self.compile(settings, rules)
+        all_proxy = self.compile(dict(settings, origin_proxy_all=True), rules)
+        self.assertEqual(all_proxy["agh-conf/AdGuardHome.yaml"], selected["agh-conf/AdGuardHome.yaml"])
+        self.assertEqual(all_proxy["compose.lab.json"], selected["compose.lab.json"])
+        manifest = all_proxy["snapshot.json"]
+        self.assertEqual(manifest["active_proxy_domains"], rules["domains"])
+        self.assertEqual(manifest["active_proxy_domain_suffixes"], ["example.org"])
+        self.assertTrue(manifest["origin_proxy_all"])
+        self.assertEqual(manifest["active_ipv6_domains"], [])
+        self.assertEqual(all_proxy["gost.json"]["bypasses"][0]["matchers"], ["*:443"])
+        hap = all_proxy["haproxy.cfg"]
+        accept = hap.index("tcp-request content accept if policy_allowed")
+        self.assertLess(hap.index("reject unless { req.ssl_hello_type 1 }"), accept)
+        self.assertLess(hap.index("!policy_allowed"), accept)
+        self.assertLess(hap.index("policy_excluded"), accept)
+        self.assertLess(accept, hap.index("do-resolve(sess.ip,origin_dns,ipv4)"))
+        self.assertIn("use_backend origin_proxy if policy_allowed", hap)
+        self.assertNotIn("acl proxy_selected", hap)
+        self.assertNotIn("acl ipv6_selected", hap)
+
+    def test_relay_wide_proxy_flag_is_strict_opt_in_and_requires_dynamic_proxy_configuration(self):
+        self.assertEqual(self.compile(), self.compile(dict(self.settings, origin_proxy_all=False)))
+        for value in (None, 0, 1, "true", []):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.compile(dict(self.settings, origin_proxy_all=value))
+        without_selector = dict(self.settings, origin_proxy_all=True, origin_proxy_domains=[])
+        self.assertIn("gost.json", self.compile(without_selector))
+        with self.assertRaises(ValueError):
+            self.compile(dict(without_selector, origin_proxy=None))
+        fixed = dict(without_selector)
+        for key in ("origin_dns", "origin_ipv6_domains"):
+            fixed.pop(key)
+        with self.assertRaises(ValueError):
+            self.compile(fixed)
+
+    def test_relay_wide_connector_stays_unchanged_when_policy_off_or_excluded(self):
+        settings = dict(self.settings, origin_proxy_all=True)
+        enabled = self.compile(settings)
+        off = self.compile(settings, {"domains": [], "excluded_zones": []})
+        excluded = self.compile(settings, dict(self.rules, excluded_domains={"gemini.google.com": "Direct"}))
+        self.assertEqual(enabled["gost.json"], off["gost.json"])
+        self.assertEqual(enabled["gost.json"], excluded["gost.json"])
+        self.assertEqual(off["snapshot.json"]["active_proxy_domains"], [])
+        self.assertEqual(off["snapshot.json"]["active_proxy_domain_suffixes"], [])
+        self.assertNotIn("use_backend origin_proxy", off["haproxy.cfg"])
+        self.assertIn("tcp-request content reject", off["haproxy.cfg"])
+        self.assertEqual(off["compose.lab.json"]["services"]["proxy"], enabled["compose.lab.json"]["services"]["proxy"])
+
     def test_generated_file_hash_and_generation_bind_nonsecret_upstream_and_selector(self):
         result = self.compile()
         with tempfile.TemporaryDirectory() as temporary:
