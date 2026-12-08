@@ -8,6 +8,13 @@
   "own_public_ipv4": [],
   "origin_ipv6_domains": [],
   "own_public_ipv6": [],
+  "origin_proxy_domains": [],
+  "origin_proxy": {
+    "host": "proxy.example.org",
+    "port": 3128,
+    "protocol": "http",
+    "auth_file": "/opt/smart-dns/.local/secrets/origin-proxy.auth"
+  },
   "upstream_dns": ["https://dns.quad9.net/dns-query"],
   "bootstrap_dns": ["9.9.9.9"]
 }

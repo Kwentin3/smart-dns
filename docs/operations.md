@@ -13,11 +13,15 @@
 С **2026-12-08** добавлен узкий IPv6-выход Gemini; его настройки и контракт
 приведены ниже. Исторические числа
 остальных проверок относятся к дате соответствующего отчёта.
+Optional native proxy egress подготовлен как кандидат; его постоянный маршрут
+на этой стадии ещё не принят в production. Успешная отдельная проверка внешнего
+proxy не заменяет приёмку интеграции через обычный DNS/Traefik/relay-путь.
 
 ## Что работает и кому принадлежит
 
-Два контейнера Compose project `smart-dns`: `dns` (AdGuard Home) и `relay`
-(HAProxy). Общий Traefik принадлежит платформе VPS; Hermes/Authelia и соседние
+Базовые контейнеры Compose project `smart-dns`: `dns` (AdGuard Home) и `relay`
+(HAProxy). Optional proxy egress добавляет `proxy` (GOST), как описано ниже.
+Общий Traefik принадлежит платформе VPS; Hermes/Authelia и соседние
 приложения обслуживаются тем же ingress и не входят в Smart DNS.
 
 - **DoH:** HTTPS/443 → общий Traefik с точным resolver Host/path → AGH HTTP.
@@ -48,6 +52,7 @@ DNS/TLS-проверка не доказывает полную функцию �
 | Приватная история политики, Git **2.30.2** | `policy_git.directory`: `/opt/smart-dns/.local/policy/rules`; отслеживаются только `pilot.json`, `registry.json`, `sources.json`. Remote/branch и author identity — native `.git/config`; выделенный SSH profile/key принадлежат service account и находятся вне Git |
 | AGH **0.107.80** | Writable `/opt/smart-dns/runtime/agh-conf/AdGuardHome.yaml`: актуальные клиенты/отзывы, admin, effective rules; bootstrap `settings.client_ids` не заменяет этот owner. Work directory — tmpfs, durable history там нет; query log/statistics отключены |
 | HAProxy **3.2.26-alpine** | Actual generation из `smart-dns status`: её `compose.production.json`, `haproxy.cfg`, `denied-v4.txt`, `snapshot.json` и `inputs/`. Relay работает из архива product-releases, AGH — из `/opt/smart-dns/runtime/compose.production.json`; это разные действующие Compose paths |
+| GOST **3.3.3**, optional candidate | Compiler-owned `gost.json` в принятом bundle; upstream metadata — private settings `origin_proxy`. Credentials — отдельный root-owned `0600` файл `auth_file`, вне Git и архивов поколений. Наличие кода/lock не доказывает deployment |
 | Общий Traefik **3.6.25** | Native platform Compose `/opt/platform/traefik/compose.platform-edge.yml` с ingress overlay и `/opt/smart-dns/runtime/edge.override.json`. Полный текущий набор `-f` брать из container labels, включая env и внешние сети; не запускать по одному base-файлу |
 | AGH TLS / Certbot **1.12.0** | `/opt/smart-dns/tls`; соответствующая lineage в `/etc/letsencrypt/{live,archive,renewal,accounts}`. Пароль admin — manifest `admin_password_file`, сейчас `/opt/smart-dns/runtime/admin-password`; не выводить его в терминал/отчёт |
 | acme-dns **2.0.2**, client **0.3** | Unit `smart-dns-acme.service`; config `/etc/smart-dns/acme-dns.cfg`; SQLite `/var/lib/smart-dns-acme/acme-dns.db`; отдельные credentials `/etc/acmedns/clientstorage.json`; binaries `/usr/local/lib/smart-dns-acme/`. Registration штатно закрыта, API только loopback |
@@ -72,7 +77,9 @@ native policy/relay, но не заменяет проверку образа AG
 Согласованный охват — только точные имена `gemini.google.com`,
 `accounts.google.com` и `waa-pa.clients6.google.com`. Их native DNS-ответ
 по-прежнему указывает на relay IPv4; HAProxy выбирает origin IPv6 по SNI.
-IPv6 на устройстве или домашнем роутере для этого не нужен. Остальные имена
+IPv6 на устройстве или домашнем роутере для этого не нужен. При включении
+proxy для тех же имён он получает приоритет; IPv6-настройки сохраняются для
+возврата прямого маршрута. Остальные имена
 продолжают использовать прежний origin IPv4, включая его защитные проверки.
 
 Два поля canonical private settings включают этот режим:
@@ -115,7 +122,102 @@ override; пользователь подтвердил работу Gemini по
 инфраструктуры нужны согласованные прежние settings/source/bundle; один
 policy rollback не отключает эту сеть и не меняет origin family.
 
-AGH/relay pinned references находятся в [image lock](../config/images.lock.json)
+## Внешний proxy для Gemini: opt-in
+
+**Стадия: кандидат, постоянное внедрение ещё не принято.** Отдельная проверка
+разрешённого пользователем HTTP CONNECT дала CONNECT 200 и Gemini HTTP 200
+с проверенным исходным Google TLS; Google определил выход как United States.
+Это проверка upstream, а не receipt работы постоянного relay-маршрута.
+
+Режим включается непустым `origin_proxy_domains` в canonical private settings.
+Согласованный список в лексикографическом порядке:
+
+```json
+{
+  "origin_proxy_domains": [
+    "accounts.google.com",
+    "gemini.google.com",
+    "waa-pa.clients6.google.com"
+  ],
+  "origin_proxy": {
+    "host": "proxy.example.org",
+    "port": 3128,
+    "protocol": "http",
+    "auth_file": "/opt/smart-dns/.local/secrets/origin-proxy.auth"
+  }
+}
+```
+
+Это пример формы, не endpoint провайдера. Непустой список требует `origin_dns`.
+Имена должны быть точными, уникальными и отсортированными; настройка не даёт
+новых разрешений каталогу. HAProxy сначала проверяет TLS/SNI, admission и
+исключения, затем выбирает активное пересечение proxy-списка с wire policy.
+Для этих имён native SNI handler GOST получает исходный ClientHello, создаёт
+HTTP CONNECT через заданный upstream и передаёт Google TLS без MITM. Прямое
+разрешение origin и `set-dst` этого маршрута не выполняются; при отказе proxy
+соединение завершается, прямого IPv6/IPv4 fallback нет.
+
+`protocol: http` означает CONNECT по TCP к внешнему proxy; этот транспорт
+разрешён пользователем. Google TLS остаётся сквозным, но CONNECT-имя и
+Proxy-Authorization передаются провайдеру без внешнего TLS. `protocol: https`
+допустим только для endpoint с работающим TLS: генератор задаёт native TLS
+dialer с `secure: true` и проверкой имени `host`. Нельзя включать обход проверки
+сертификата или считать порт proxy доказательством HTTPS. Провайдер разрешает
+имя Google на своей стороне; локальный numeric check-then-connect direct origin
+не является доказательством его DNS/egress-политики.
+
+Генератор — единственный владелец финального `gost.json`: SNI handler, один
+CONNECT hop, service-level whitelist настроенных имён только на `:443` и
+ссылка `connector.auth.file: /run/secrets/proxy-auth`. Отдельной редактируемой
+копии policy в приватном GOST-config нет. Не переносить whitelist на hop/node:
+там несовпадение может сократить chain вместо отказа. `snapshot.json` содержит
+configured/active proxy names, upstream metadata и `proxy_files_sha256`.
+
+Credentials хранятся отдельно в `auth_file`: абсолютный Linux-путь внутри
+`.local`, вне releases/receipts и policy Git; owner root, mode `0600`. Native
+формат GOST — одна строка `USERNAME PASSWORD` с пробелом-разделителем и завершающим
+LF. Подготовить её приватно и проверить представимость фактических credentials;
+не помещать user/password в settings, Compose env/argv, PR или терминальный
+вывод. Compiler не читает auth-файл и не проверяет его наличие; перед cutover
+оператор проверяет файл и права. В контейнер монтируются только compiler-owned
+`./gost.json` и этот auth-файл read-only. TRACE/debug dump не включать: native
+CONNECT connector может вывести заголовок Proxy-Authorization.
+
+Compose добавляет ограниченный `proxy` без опубликованных портов, Docker socket
+и публичного Traefik router. Private IPv4 bridge `smart-dns_proxy` соединяет
+только `relay` и `proxy`; GOST выходит к upstream через native Docker NAT.
+HAProxy обнаруживает `proxy:9443` через отдельный native Docker resolver.
+DNS/DoT, общий edge и прочие direct IPv6/IPv4 направления сохраняются.
+
+Обычные `off`, `on`, `exclude`, `include`, `apply` и `refresh` работают через
+существующего владельца policy. OFF/exclude делают selector dormant, но не
+удаляют GOST, сеть и настроенный whitelist; обычный apply пересоздаёт только
+relay и сохраняет identity/config GOST. Пустой proxy-список выключает эту
+capability; в существующей установке это уже изменение инфраструктуры.
+Первое включение, смена upstream/protocol/настроенного scope или пути auth-файла
+требуют отдельного согласованного native component cutover. Ротация содержимого
+auth-файла требует адресного перезапуска GOST, чтобы native loader перечитал его.
+
+Для cutover сохранить прежние settings/source/bundle и native rollback;
+подготовить финальный bundle штатным compiler, сверить pinned images,
+`haproxy -c`, GOST config/secret mounts и отсутствие public listener.
+После переключения проверить `smart-dns status`/`matches`, исходный Google
+certificate и Gemini через обычный пользовательский путь, proxy exit,
+один незатронутый direct сервис, OFF/exclude и последующий штатный apply с
+сохранением GOST. До этого кандидат не считается production acceptance.
+При rollback вернуть согласованные settings/source/bundle и прямой IPv6-маршрут,
+затем адресно убрать только proxy-компонент/сеть, если они больше не используются.
+Policy rollback не возвращает settings/upstream. Существующие
+`origin_ipv6_domains`/`own_public_ipv6` сохранять; общий IPv6/fallback из
+[#28](https://github.com/Kwentin3/smart-dns/issues/28) в этот срез не входит.
+
+Native источники: [SNI handler](https://gost.run/en/tutorials/protocols/sni/),
+[HTTP connector](https://gost.run/en/reference/connectors/http/),
+[auth.file](https://gost.run/en/concepts/auth/#loading-from-file),
+[TLS verification](https://gost.run/en/tutorials/tls/#client-settings),
+[service-level whitelist](https://gost.run/en/concepts/bypass/#service-level-bypass).
+
+AGH/relay/proxy pinned references находятся в [image lock](../config/images.lock.json)
 и effective Compose; сверять также running image ID/RepoDigest. `edge` в lock —
 образ лабораторного fixture, не инструкция обновления общего Traefik, где сейчас
 задан version tag. ACME binaries сверяются по
