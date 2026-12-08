@@ -100,6 +100,54 @@ def relay_findings(current, expected, directory, manifest, image_id):
     return sorted(set(findings))
 
 
+def proxy_findings(current, configuration, directory, manifest, image_id=None):
+    """Observe the optional native connector without reading its auth file.
+
+    Policy operations recreate only relay. An unchanged connector may keep an
+    identical compiler-owned config mounted from an older immutable generation.
+    """
+    expected = configuration["services"].get("proxy")
+    if expected is None:
+        return ["unexpected-proxy-container"] if current is not None else []
+    if current is None:
+        return ["proxy-container-missing"]
+    findings = []
+    if not current["State"]["Running"] or current["State"].get("Health", {}).get("Status", "healthy") != "healthy":
+        findings.append("proxy-not-ready")
+    if current["Config"]["Image"] != expected["image"] or current["Image"] != image_id:
+        findings.append("proxy-image-drift")
+    if current["Config"].get("Cmd") != expected["command"]:
+        findings.append("proxy-command-drift")
+    host = current.get("HostConfig", {})
+    if not host.get("ReadonlyRootfs") or host.get("PortBindings"):
+        findings.append("proxy-isolation-drift")
+    networks = {configuration["networks"][key]["name"] for key in expected["networks"]}
+    if set(current["NetworkSettings"]["Networks"]) != networks:
+        findings.append("proxy-network-drift")
+    if any(item.split("=", 1)[0] == "GOST_LOGGER_LEVEL" and item.split("=", 1)[-1].lower() in ("debug", "trace")
+           for item in current["Config"].get("Env", [])):
+        findings.append("proxy-unsafe-log-level")
+    for volume in expected["volumes"]:
+        source, target, mode = volume.rsplit(":", 2)
+        require(mode == "ro", "proxy mounts must be read-only")
+        mounted = [item for item in current["Mounts"] if item["Destination"] == target]
+        if len(mounted) != 1 or mounted[0]["RW"]:
+            findings.append("proxy-mount-drift")
+            continue
+        if source == "./gost.json":
+            actual = Path(mounted[0]["Source"]).resolve()
+            if actual.name != "gost.json" or actual.parent.parent != Path(directory).resolve().parent:
+                findings.append("proxy-config-source-drift")
+            if not actual.is_file() or hashlib.sha256(actual.read_bytes()).hexdigest() != manifest.get("proxy_files_sha256", {}).get("gost.json"):
+                findings.append("proxy-config-bytes-drift")
+        elif target == "/run/secrets/proxy-auth":
+            if mounted[0]["Source"] != source:
+                findings.append("proxy-auth-mount-drift")
+        else:
+            raise PolicyError("unexpected proxy mount")
+    return sorted(set(findings))
+
+
 def read_status(settings, catalog, *, project, management_base, admin_username, admin_password,
                 production=False, registry=None, origins=None, docker_read=None, api_read=None):
     """Bounded service-policy observations, never a receipt or client-state owner.
@@ -152,6 +200,10 @@ def read_status(settings, catalog, *, project, management_base, admin_username, 
                        item["Config"]["Labels"].get("com.docker.compose.service") == name]
             require(len(matches) == 1, "exactly one owned DNS and relay required")
             services[name] = matches[0]
+        proxies = [item for item in items if item["Config"]["Labels"].get("com.docker.compose.service") == "proxy"]
+        require(len(proxies) <= 1, "ambiguous owned proxy containers")
+        if proxies:
+            services["proxy"] = proxies[0]
         return services
 
     initial = owned()
@@ -167,6 +219,9 @@ def read_status(settings, catalog, *, project, management_base, admin_username, 
     management_owned(address, port, initial["dns"], native_port)
     image_id = json.loads(docker("image", "inspect", expected["image"]))[0]["Id"]
     findings = relay_findings(current, expected, directory, manifest, image_id)
+    proxy_image = configuration["services"].get("proxy", {}).get("image")
+    proxy_image_id = json.loads(docker("image", "inspect", proxy_image))[0]["Id"] if proxy_image else None
+    findings.extend(proxy_findings(initial.get("proxy"), configuration, directory, manifest, proxy_image_id))
     effective = native_rules()
     if effective != manifest["service_rules"]:
         findings.append("native-rules-differ-from-mounted-generation")
@@ -178,11 +233,16 @@ def read_status(settings, catalog, *, project, management_base, admin_username, 
         findings.append("native-rules-differ-from-desired")
     if expected != desired[compose_name]["services"]["relay"]:
         findings.append("relay-configuration-differs-from-desired")
+    if configuration["services"].get("proxy") != desired[compose_name]["services"].get("proxy"):
+        findings.append("proxy-configuration-differs-from-desired")
+    if manifest.get("proxy_files_sha256", {}) != desired_manifest.get("proxy_files_sha256", {}):
+        findings.append("proxy-policy-differs-from-desired")
     for name, expected_hash in desired_manifest["relay_files_sha256"].items():
         if manifest["relay_files_sha256"].get(name) != expected_hash:
             findings.append("relay-policy-differs-from-desired")
     final = owned()
     findings.extend(relay_findings(final["relay"], expected, directory, manifest, image_id))
+    findings.extend(proxy_findings(final.get("proxy"), configuration, directory, manifest, proxy_image_id))
     identity = lambda value: [(name, item["Id"], item["State"]["StartedAt"]) for name, item in sorted(value.items())]
     if identity(initial) != identity(final) or native_rules() != effective:
         findings.append("native-state-changed-during-status")
@@ -234,6 +294,11 @@ def validate_candidate(accepted, candidate, settings, catalog, origins=None, *, 
     old_infra["services"]["relay"].pop("labels")
     new_infra["services"]["relay"].pop("labels")
     require(old_infra == new_infra, "non-service infrastructure change rejected")
+    if new_compose["services"].get("proxy") is not None:
+        require(new_compose["services"]["proxy"] == expected[compose_name]["services"]["proxy"], "candidate proxy differs from renderer")
+        require("@sha256:" in new_compose["services"]["proxy"]["image"], "immutable proxy image required")
+        require(old_manifest.get("proxy_files_sha256") == new_manifest.get("proxy_files_sha256"),
+                "proxy transport changes require a component cutover")
     return old_manifest, new_manifest, old_compose, new_compose
 
 
@@ -380,7 +445,13 @@ def main():
             timeout()
             time.sleep(.25)
         image = json.loads(docker("image", "inspect", expected["image"]).stdout)[0]
-        findings = relay_findings(current, expected, directory, old_manifest if directory == accepted else new_manifest, image["Id"])
+        manifest = old_manifest if directory == accepted else new_manifest
+        findings = relay_findings(current, expected, directory, manifest, image["Id"])
+        proxies = [item for item in containers() if item["Config"]["Labels"].get("com.docker.compose.service") == "proxy"]
+        require(len(proxies) <= 1, "ambiguous owned proxy containers")
+        proxy_image = configuration["services"].get("proxy", {}).get("image")
+        proxy_image_id = json.loads(docker("image", "inspect", proxy_image).stdout)[0]["Id"] if proxy_image else None
+        findings.extend(proxy_findings(proxies[0] if proxies else None, configuration, directory, manifest, proxy_image_id))
         require(not findings, "; ".join(findings))
         if wait:
             addresses = [n["IPAddress"] for n in current["NetworkSettings"]["Networks"].values() if n["IPAddress"]]

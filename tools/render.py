@@ -7,7 +7,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import tempfile
 
@@ -163,24 +163,61 @@ def compile_config(rules, settings, origins=None):
     wire_scope = {"domains": domains, "domain_suffixes": suffixes}
     relay_ip = str(ipaddress.IPv4Address(settings["relay_ipv4"]))
     dynamic_origin = "origin_dns" in settings
-    ipv6_domains = settings.get("origin_ipv6_domains", [])
-    if (not isinstance(ipv6_domains, list) or any(not isinstance(name, str) for name in ipv6_domains) or
-            ipv6_domains != sorted(set(ipv6_domains)) or len(ipv6_domains) > limit):
-        raise ValueError("origin_ipv6_domains requires unique sorted exact names")
-    own_ipv6, active_ipv6_domains = [], []
-    if ipv6_domains:
-        if not dynamic_origin:
-            raise ValueError("IPv6 origin selection requires dynamic origin DNS")
-        for name in ipv6_domains:
+
+    def selected_origin_names(key):
+        configured = settings.get(key, [])
+        if (not isinstance(configured, list) or any(not isinstance(name, str) for name in configured) or
+                configured != sorted(set(configured)) or len(configured) > limit):
+            raise ValueError(key + " requires unique sorted exact names")
+        if configured and not dynamic_origin:
+            raise ValueError(key + " requires dynamic origin DNS")
+        active = []
+        for name in configured:
             hostname(name)
             if any(name == root or name.endswith("." + root) for root in protected):
-                raise ValueError("IPv6 origin selection cannot target an own domain")
+                raise ValueError(key + " cannot target an own domain")
             admitted = name in domains or any(name == root or name.endswith("." + root) for root in suffixes)
             # Family preferences never grant admission. Keep inactive names
             # dormant so ordinary service OFF/exclude operations still compile.
             if (admitted and name not in exact_exceptions and
                     not any(name == root or name.endswith("." + root) for root in blocked)):
-                active_ipv6_domains.append(name)
+                active.append(name)
+        return configured, active
+
+    ipv6_domains, active_ipv6_domains = selected_origin_names("origin_ipv6_domains")
+    proxy_domains, active_proxy_domains = selected_origin_names("origin_proxy_domains")
+    proxy = None
+    if proxy_domains:
+        proxy = settings.get("origin_proxy")
+        if not isinstance(proxy, dict) or set(proxy) != {"host", "port", "protocol", "auth_file"}:
+            raise ValueError("origin_proxy requires host, port, protocol and private auth_file metadata only")
+        host, port, protocol, auth_file = (proxy[key] for key in ("host", "port", "protocol", "auth_file"))
+        if not isinstance(host, str):
+            raise ValueError("proxy host must be a canonical public IPv4 or exact hostname")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            hostname(host)
+            if any(host == root or host.endswith("." + root) for root in protected):
+                raise ValueError("proxy host cannot target an own domain")
+        else:
+            public_v4(host)
+            if host in ({relay_ip} | set(settings.get("own_public_ipv4", []))) or any(
+                    ipaddress.IPv4Address(host) in ipaddress.IPv4Network(network) for network in DENIED_ORIGIN_V4):
+                raise ValueError("proxy host cannot target own ingress or infrastructure")
+        if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("http", "https"):
+            raise ValueError("proxy requires an explicit port and http or https protocol")
+        if (not isinstance(auth_file, str) or any(char in auth_file for char in (":", "\n", "\r", "\0", "\\", "$")) or
+                not PurePosixPath(auth_file).is_absolute() or ".local" not in PurePosixPath(auth_file).parts or
+                ".." in PurePosixPath(auth_file).parts or str(PurePosixPath(auth_file)) != auth_file or
+                PurePosixPath(auth_file).name in ("", ".local")):
+            raise ValueError("proxy auth_file must be a canonical absolute private .local Linux file path")
+        proxy = {"host": host, "port": port, "protocol": protocol, "auth_file": auth_file}
+    # The explicit proxy route takes priority without withdrawing the configured
+    # direct IPv6 preference that a later proxy disable/rollback must restore.
+    active_ipv6_domains = [name for name in active_ipv6_domains if name not in active_proxy_domains]
+    own_ipv6 = []
+    if ipv6_domains:
         own_ipv6 = settings.get("own_public_ipv6")
         if (not isinstance(own_ipv6, list) or not own_ipv6 or
                 any(not isinstance(value, str) for value in own_ipv6) or
@@ -239,6 +276,9 @@ def compile_config(rules, settings, origins=None):
         fingerprint_inputs.update(origin_ipv6_domains=ipv6_domains, own_public_ipv6=own_ipv6,
                                   active_ipv6_domains=active_ipv6_domains,
                                   allowed_v6="2000::/3", denied_v6=list(DENIED_ORIGIN_V6))
+    if proxy_domains:
+        fingerprint_inputs.update(origin_proxy_domains=proxy_domains, active_proxy_domains=active_proxy_domains,
+                                  origin_proxy=proxy, proxy_image=IMAGES["proxy"])
     fingerprint = hashlib.sha256(json.dumps(fingerprint_inputs, sort_keys=True).encode()).hexdigest()
     user_rules = []
     for d in domains:
@@ -296,6 +336,10 @@ def compile_config(rules, settings, origins=None):
             hap += ["  tcp-request content reject unless { req.ssl_hello_type 1 }"]
         hap += ["  tcp-request content reject if { req.ssl_hello_type 1 } !policy_allowed"]
         if dynamic_origin:
+            if active_proxy_domains:
+                for name in active_proxy_domains:
+                    hap += [f"  acl proxy_selected req.ssl_sni,lower -m str {name}"]
+                hap += ["  tcp-request content accept if proxy_selected"]
             if active_ipv6_domains:
                 for name in active_ipv6_domains:
                     hap += [f"  acl ipv6_selected req.ssl_sni,lower -m str {name}"]
@@ -321,12 +365,18 @@ def compile_config(rules, settings, origins=None):
     else:
         hap += ["  tcp-request content reject"]
     if dynamic_origin and (domains or suffixes):
+        if active_proxy_domains:
+            hap += ["  use_backend origin_proxy if proxy_selected"]
         hap += ["  default_backend origin_dynamic", "backend origin_dynamic", "  timeout tunnel 10m", "  server checked 0.0.0.0:0"]
     else:
         for i, d in enumerate(domains):
             hap += [f"  use_backend origin_{i} if {{ req.ssl_sni,lower -m str {d} }}"]
         hap += ["  default_backend denied"]
     hap += ["backend denied", "  tcp-request content reject"]
+    if proxy_domains:
+        hap += ["resolvers proxy_internal", "  nameserver docker 127.0.0.11:53",
+                "  timeout resolve 1s", "  timeout retry 1s", "backend origin_proxy", "  timeout tunnel 10m",
+                "  server connector proxy:9443 resolvers proxy_internal init-addr none"]
     if dynamic_origin:
         hap += ["resolvers origin_dns"]
         for i, address in enumerate(origin_dns):
@@ -377,13 +427,40 @@ def compile_config(rules, settings, origins=None):
           "command": ["--entrypoints.websecure.address=:8443", "--providers.docker=true", "--providers.docker.exposedbydefault=false", "--providers.docker.constraints=Label(`smart-dns.lab`,`true`)", "--api.dashboard=false", "--accesslog=true", "--accesslog.format=json", "--accesslog.fields.defaultmode=drop", "--accesslog.fields.names.RouterName=keep", "--accesslog.fields.names.ServiceName=keep", "--accesslog.fields.names.DownstreamStatus=keep", "--accesslog.fields.headers.defaultmode=drop", "--accesslog.fields.headers.names.X-Lab-Case=keep"]},
         "existing-site": {**bounded, "image": IMAGES["fixture"], "labels": {"traefik.enable": "true", "traefik.http.routers.existing.rule": "Host(`existing.example.net`)", "traefik.http.routers.existing.entrypoints": "websecure", "traefik.http.routers.existing.tls": "true", "traefik.http.services.existing.loadbalancer.server.port": "80"}}
     }
+    if proxy_domains:
+        services["proxy"] = {**bounded, "image": IMAGES["proxy"], "read_only": True,
+            "cpus": 0.25, "pids_limit": 64, "networks": ["proxy"],
+            "command": ["-C", "/etc/gost/config.json"], "labels": {"traefik.enable": "false"},
+            "volumes": ["./gost.json:/etc/gost/config.json:ro", proxy["auth_file"] + ":/run/secrets/proxy-auth:ro"]}
     for service in services.values():
         service.setdefault("labels", {})["smart-dns.lab"] = "true"
     if dot is not None:
         services["dns"]["volumes"].append("${DOT_CERT_DIR:?private TLS directory required}:/certs:ro")
         services["relay"]["networks"] = ["default", "dns"]
         services["relay"]["ports"].append("127.0.0.1:1853:8853")
-    artifacts = {"agh-conf/AdGuardHome.yaml": agh, "haproxy.cfg": "\n".join(hap) + "\n", "compose.lab.json": {"services": services, "networks": {"default": {}, "dns": {}}}, "snapshot.json": {"status": "candidate-not-applied", "sha256": fingerprint, "domains": desired_domains, "desired_services": rules.get("service_states", []), "excluded_domains": rules.get("excluded_domains", {}), "origins": origins, "images": IMAGES}}
+    images = {name: image for name, image in IMAGES.items() if name != "proxy" or proxy_domains}
+    artifacts = {"agh-conf/AdGuardHome.yaml": agh, "haproxy.cfg": "\n".join(hap) + "\n", "compose.lab.json": {"services": services, "networks": {"default": {}, "dns": {}}}, "snapshot.json": {"status": "candidate-not-applied", "sha256": fingerprint, "domains": desired_domains, "desired_services": rules.get("service_states", []), "excluded_domains": rules.get("excluded_domains", {}), "origins": origins, "images": images}}
+    if proxy_domains:
+        services["relay"]["networks"] = [*services["relay"].get("networks", ["default"]), "proxy"]
+        artifacts["compose.lab.json"]["networks"]["proxy"] = {"name": "smart-dns_proxy", "enable_ipv6": False}
+        # One compiler owns the complete native policy/config. The native auth
+        # loader alone reads the separately mounted private credential file.
+        dialer = {"type": "tls" if proxy["protocol"] == "https" else "tcp"}
+        if proxy["protocol"] == "https":
+            dialer["tls"] = {"secure": True, "serverName": proxy["host"]}
+        artifacts["gost.json"] = {
+            "log": {"level": "warn"},
+            "services": [{"name": "origin-proxy", "addr": ":9443", "bypass": "selected-origins",
+                          "handler": {"type": "sni", "chain": "upstream"}, "listener": {"type": "tcp"}}],
+            "bypasses": [{"name": "selected-origins", "whitelist": True,
+                          "matchers": [name + ":443" for name in proxy_domains]}],
+            "chains": [{"name": "upstream", "hops": [{"name": "proxy", "nodes": [{"name": "endpoint",
+                "addr": proxy["host"] + ":" + str(proxy["port"]), "connector": {"type": "http",
+                    "auth": {"file": "/run/secrets/proxy-auth"}},
+                "dialer": dialer}]}]}]}
+        artifacts["snapshot.json"].update(origin_proxy_domains=proxy_domains, active_proxy_domains=active_proxy_domains,
+                                           origin_proxy=proxy, proxy_files_sha256={"gost.json": hashlib.sha256(
+                                               (json.dumps(artifacts["gost.json"], indent=2) + "\n").encode()).hexdigest()})
     if ipv6_domains:
         services["relay"]["networks"] = [*services["relay"].get("networks", ["default"]), "ipv6"]
         artifacts["compose.lab.json"]["networks"]["ipv6"] = {
@@ -433,7 +510,8 @@ def compile_production(rules, settings, origins=None):
     artifacts = compile_config(rules, settings, origins)
     compose = artifacts.pop("compose.lab.json")
     ipv6_network = compose["networks"].get("ipv6")
-    compose["services"] = {name: service for name, service in compose["services"].items() if name in ("dns", "relay")}
+    proxy_network = compose["networks"].get("proxy")
+    compose["services"] = {name: service for name, service in compose["services"].items() if name in ("dns", "relay", "proxy")}
     compose["networks"] = {"dns": {"name": "smart-dns_dns"}, "edge": {"external": True, "name": "edge"}}
     dns, relay = compose["services"]["dns"], compose["services"]["relay"]
     dns.update(user="65532:65532", ports=["127.0.0.1:13000:3000"],
@@ -442,7 +520,10 @@ def compile_production(rules, settings, origins=None):
     if ipv6_network is not None:
         compose["networks"]["ipv6"] = ipv6_network
         relay["networks"].append("ipv6")
-    for service in (dns, relay):
+    if proxy_network is not None:
+        compose["networks"]["proxy"] = proxy_network
+        relay["networks"].append("proxy")
+    for service in compose["services"].values():
         service["restart"] = "unless-stopped"
         service["labels"].pop("smart-dns.lab")
     dns["labels"].update({"traefik.docker.network": "smart-dns_dns",

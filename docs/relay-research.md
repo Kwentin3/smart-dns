@@ -4,6 +4,39 @@ Research date: 2026-11-06. Scope: an offline pilot; no server changes, public
 listeners, DNS overrides, or deployment. This document records source evidence,
 not successful runtime acceptance.
 
+The fixed-origin recommendation below is historical. Current direct dynamic
+IPv4/selected IPv6 operation and the optional external-proxy candidate belong to
+[the operating contract](operations.md); they do not inherit the old pilot's
+runtime verdict.
+
+## External CONNECT egress: 2026-12-08 source decision
+
+HAProxy retains admission and exact active SNI selection. Stock 3.2 does not
+provide the required outbound HTTP CONNECT handshake for opaque TCP traffic;
+the [upstream feature request](https://github.com/haproxy/haproxy/issues/1542)
+remains open. `tcp-check` CONNECT runs on a healthcheck connection, and
+`send-proxy` sends the separate PROXY protocol. Neither establishes the user's
+CONNECT data path. No HAProxy fork, Lua handshake or custom SNI parser is used.
+
+The optional candidate uses native GOST 3.3.3 SNI handler, HTTP connector and TCP
+dialer for the user-approved HTTP upstream. An HTTPS upstream instead requires
+the native TLS dialer with certificate/name verification enabled. The
+[CONNECT connector source](https://github.com/go-gost/x/blob/master/connector/http/connector.go)
+shows CONNECT, Basic Proxy-Authorization and non-200 rejection; the
+[TLS documentation](https://gost.run/en/tutorials/tls/#client-settings) explicitly
+requires `secure: true` for verification. Source links to master are research
+pointers; the deployed candidate must be checked against its locked release.
+
+One compiler emits final `gost.json` and its service-level exact destination
+whitelist. Only credential contents are external through native `auth.file`.
+Google client TLS remains opaque; no MITM certificate is installed. The proxy
+route precedes the existing direct-family selection for its three active names;
+OFF/exclude preserve infrastructure and withdraw admission. Proxy failure has
+no direct fallback. Upstream viability was separately checked, but permanent
+integration deployment and ordinary-client acceptance remain pending. See the
+[runbook](operations.md#внешний-proxy-для-gemini-opt-in) for credentials,
+component cutover, acceptance and rollback boundaries.
+
 ## Recommendation
 
 Use ready-made **HAProxy 3.2.26 in TCP mode**, with one exact SNI entry and one

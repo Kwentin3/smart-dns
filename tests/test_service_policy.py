@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools.render import approved_rules, compile_config, write_new
-from tools.service_policy import PolicyError, read_status, validate_candidate
+from tools.service_policy import PolicyError, proxy_findings, read_status, validate_candidate
 
 
 class ServicePolicyTests(unittest.TestCase):
@@ -80,6 +80,63 @@ class ServicePolicyTests(unittest.TestCase):
         labels = compose["services"]["relay"]["labels"]
         self.assertEqual(labels["traefik.enable"], "false")
         self.assertFalse(any(key.startswith("traefik.tcp.routers.") for key in labels))
+
+    def proxy_bundles(self):
+        settings = {**self.settings, "origin_proxy_domains": ["chatgpt.com"],
+                    "origin_proxy": {"host": "proxy.example.org", "port": 8080, "protocol": "http",
+                                     "auth_file": "/opt/smart-dns/.local/secrets/proxy-auth"}}
+        self.accepted = self.bundle("proxy-accepted", self.catalog, settings)
+        self.candidate = self.bundle("proxy-candidate", self.changed, settings)
+        return settings
+
+    def test_proxy_service_off_preserves_connector_without_granting_admission(self):
+        settings = self.proxy_bundles()
+        old, new, old_compose, new_compose = self.validate(settings=settings)
+        self.assertEqual(old["active_proxy_domains"], ["chatgpt.com"])
+        self.assertEqual(new["active_proxy_domains"], [])
+        self.assertEqual(old_compose["services"]["proxy"], new_compose["services"]["proxy"])
+
+    def test_proxy_policy_tampering_cannot_be_approved_by_updated_receipt(self):
+        settings = self.proxy_bundles()
+        self.mutate_json("gost.json", lambda value: value["bypasses"][0].update(matchers=["example.com:443"]))
+        changed_hash = hashlib.sha256((self.candidate / "gost.json").read_bytes()).hexdigest()
+        self.mutate_json("snapshot.json", lambda value: value["proxy_files_sha256"].update({"gost.json": changed_hash}))
+        with self.assertRaisesRegex(PolicyError, "native renderer"):
+            self.validate(settings=settings)
+
+    def test_proxy_transport_changes_require_explicit_component_cutover(self):
+        settings = self.proxy_bundles()
+        settings["origin_proxy"]["port"] = 8081
+        self.candidate = self.bundle("proxy-transport-change", self.changed, settings)
+        with self.assertRaisesRegex(PolicyError, "component cutover"):
+            self.validate(settings=settings)
+
+    def test_connector_observation_checks_actual_mount_bytes_across_policy_apply(self):
+        self.proxy_bundles()
+        compose = json.loads((self.candidate / "compose.lab.json").read_text())
+        manifest = json.loads((self.candidate / "snapshot.json").read_text())
+        expected = compose["services"]["proxy"]
+        record = {"Config": {"Image": expected["image"], "Cmd": expected["command"], "Env": []},
+                  "Image": "sha256:proxy", "State": {"Running": True},
+                  "HostConfig": {"ReadonlyRootfs": True, "PortBindings": {}},
+                  "NetworkSettings": {"Networks": {"smart-dns_proxy": {}}}}
+        record["Mounts"] = [{"Source": str((self.accepted / "gost.json").resolve()), "Destination": "/etc/gost/config.json", "RW": False},
+                            {"Source": "/opt/smart-dns/.local/secrets/proxy-auth", "Destination": "/run/secrets/proxy-auth", "RW": False}]
+        findings = lambda current=record: proxy_findings(current, compose, self.candidate, manifest, "sha256:proxy")
+        self.assertEqual(findings(), [])
+        for mutate, expected_finding in [
+            (lambda value: value["State"].update(Running=False), "proxy-not-ready"),
+            (lambda value: value["Config"].update(Image="other:latest"), "proxy-image-drift"),
+            (lambda value: value["HostConfig"].update(PortBindings={"9443/tcp": [{}]}), "proxy-isolation-drift"),
+            (lambda value: value["Config"].update(Env=["GOST_LOGGER_LEVEL=trace"]), "proxy-unsafe-log-level"),
+            (lambda value: value["Mounts"][1].update(Source="/other/auth"), "proxy-auth-mount-drift"),
+        ]:
+            changed = copy.deepcopy(record)
+            mutate(changed)
+            self.assertIn(expected_finding, findings(changed))
+        self.assertEqual(findings(None), ["proxy-container-missing"])
+        (self.accepted / "gost.json").write_text("{}\n")
+        self.assertIn("proxy-config-bytes-drift", findings())
 
     def test_manual_haproxy_guard_removal_cannot_be_approved_by_receipt_hash(self):
         path = self.candidate / "haproxy.cfg"
