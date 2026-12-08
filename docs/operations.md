@@ -13,12 +13,13 @@
 С **2026-12-08** добавлен узкий IPv6-выход Gemini; его настройки и контракт
 приведены ниже. Исторические числа
 остальных проверок относятся к дате соответствующего отчёта.
-**2026-12-08** после HTTP-пилота включён native SOCKS5 egress для трёх имён Gemini/Google.
-Штатный `apply` и `status` прошли; публичный TLS через Traefik/relay и соединения
-relay → GOST → внешний proxy подтверждены. На телефоне прямой SOCKS5-клиент
-убрал ошибку страны; это стало основанием проверить тот же протокол с VPS.
-Проверка чата через Smart DNS под аккаунтом ожидается. Техническая приёмка
-и работа прямого телефонного клиента не доказывают её успех.
+**2026-12-08** постоянно включён native SOCKS5 egress для всего website TLS/SNI,
+уже допущенного каталогом релея (`origin_proxy_all: true`). В узком режиме для
+трёх имён Gemini сохранял ошибку 1060; в расширенном пользователь подтвердил
+ответ чата под аккаунтом только через Smart DNS, без отдельного proxy-клиента
+и других VPN. Конкретные дополнительные домены пока не установлены.
+Штатный `apply` прошёл, `status` — `matches`, policy Git — `synced`.
+Автооткат эксперимента отменён, штатный refresh timer снова active/enabled.
 
 ## Что работает и кому принадлежит
 
@@ -127,16 +128,18 @@ policy rollback не отключает эту сеть и не меняет ori
 
 ## Внешний proxy для Gemini: opt-in
 
-**Стадия: кандидат, постоянное внедрение ещё не принято.** Отдельная проверка
-разрешённого пользователем HTTP CONNECT дала CONNECT 200 и Gemini HTTP 200
-с проверенным исходным Google TLS; Google определил выход как United States.
-Это проверка upstream, а не receipt работы постоянного relay-маршрута.
+**Стадия: постоянный SOCKS5-выход принят 2026-12-08 для всего допущенного
+трафика релея.** Техническая и пользовательская приёмка приведены ниже.
+Исторический HTTP CONNECT probe подтверждал только upstream и Google TLS;
+его HTTP200 не доказывал работу чата.
 
-Режим включается непустым `origin_proxy_domains` в canonical private settings.
-Согласованный список в лексикографическом порядке:
+В canonical private settings `origin_proxy_all: true` включает весь уже
+допущенный website TLS/SNI. При `false` или отсутствии флага используется
+точный `origin_proxy_domains`; прежний список сохранён для возврата узкого режима:
 
 ```json
 {
+  "origin_proxy_all": true,
   "origin_proxy_domains": [
     "accounts.google.com",
     "gemini.google.com",
@@ -151,12 +154,13 @@ policy rollback не отключает эту сеть и не меняет ori
 }
 ```
 
-Это пример формы, не endpoint провайдера. Непустой список требует `origin_dns`.
+Это пример формы, не endpoint провайдера. Оба режима требуют `origin_dns`.
 Имена должны быть точными, уникальными и отсортированными; настройка не даёт
 новых разрешений каталогу. HAProxy сначала проверяет TLS/SNI, admission и
-исключения, затем выбирает активное пересечение proxy-списка с wire policy.
-Для этих имён native SNI handler GOST получает исходный ClientHello, создаёт
-HTTP CONNECT или SOCKS5 CONNECT через заданный upstream и передаёт Google TLS без MITM. Прямое
+исключения, затем выбирает весь допущенный scope либо активное пересечение
+точного proxy-списка с wire policy. Native SNI handler GOST получает исходный
+ClientHello, создаёт HTTP CONNECT или SOCKS5 CONNECT через заданный upstream
+и передаёт исходный TLS без MITM. Прямое
 разрешение origin и `set-dst` этого маршрута не выполняются; при отказе proxy
 соединение завершается, прямого IPv6/IPv4 fallback нет.
 
@@ -176,7 +180,8 @@ dialer с `secure: true` и проверкой имени `host`. Нельзя �
 не является доказательством его DNS/egress-политики.
 
 Генератор — единственный владелец финального `gost.json`: SNI handler, один
-proxy hop, service-level whitelist настроенных имён только на `:443` и
+proxy hop, service-level whitelist только на `:443` (точные имена в узком
+режиме, `*:443` за HAProxy в общем) и
 ссылка `connector.auth.file: /run/secrets/proxy-auth`. Отдельной редактируемой
 копии policy в приватном GOST-config нет. Не переносить whitelist на hop/node:
 там несовпадение может сократить chain вместо отказа. `snapshot.json` содержит
@@ -196,13 +201,18 @@ Compose добавляет ограниченный `proxy` без опубли�
 и публичного Traefik router. Private IPv4 bridge `smart-dns_proxy` соединяет
 только `relay` и `proxy`; GOST выходит к upstream через native Docker NAT.
 HAProxy обнаруживает `proxy:9443` через отдельный native Docker resolver.
-DNS/DoT, общий edge и прочие direct IPv6/IPv4 направления сохраняются.
+DNS/DoT и общий edge сохраняются. В общем режиме прямой origin IPv6/IPv4
+для допущенных сайтов не используется; прочий трафик VPS не меняется.
+Семейство адреса на участке внешний proxy → сайт выбирает провайдер proxy.
+При недоступности upstream остановятся соединения ко всем допущенным сайтам:
+автоматического прямого обхода proxy нет.
 
 Обычные `off`, `on`, `exclude`, `include`, `apply` и `refresh` работают через
 существующего владельца policy. OFF/exclude делают selector dormant, но не
 удаляют GOST, сеть и настроенный whitelist; обычный apply пересоздаёт только
 relay и сохраняет identity/config GOST. Пустой proxy-список выключает эту
-capability; в существующей установке это уже изменение инфраструктуры.
+capability только при `origin_proxy_all: false`; в существующей установке
+это уже изменение инфраструктуры.
 Первое включение, смена upstream/protocol/настроенного scope или пути auth-файла
 требуют отдельного согласованного native component cutover. Ротация содержимого
 auth-файла требует адресного перезапуска GOST, чтобы native loader перечитал его.
@@ -214,14 +224,16 @@ auth-файла требует адресного перезапуска GOST, �
 certificate и Gemini через обычный пользовательский путь, proxy exit,
 один незатронутый direct сервис, OFF/exclude и последующий штатный apply с
 сохранением GOST. До этого кандидат не считается production acceptance.
-При rollback вернуть согласованные settings/source/bundle и прямой IPv6-маршрут,
-затем адресно убрать только proxy-компонент/сеть, если они больше не используются.
+При rollback вернуть согласованные settings/source/bundle предыдущего режима;
+для возврата полностью прямого выхода адресно убрать только proxy-компонент/сеть,
+если они больше не используются.
 Policy rollback не возвращает settings/upstream. Существующие
 `origin_ipv6_domains`/`own_public_ipv6` сохранять; общий IPv6/fallback из
 [#28](https://github.com/Kwentin3/smart-dns/issues/28) в этот срез не входит.
 
-Техническая приёмка SOCKS5 **2026-12-08**, [PR #30](https://github.com/Kwentin3/smart-dns/pull/30):
-установлен source `148cc58`, CLI и refresh используют его. Все 204 offline tests
+Историческая техническая приёмка узкого SOCKS5 **2026-12-08**,
+[PR #30](https://github.com/Kwentin3/smart-dns/pull/30):
+был установлен source `148cc58`. Все 204 offline tests
 и обе проверки GitHub CI прошли. Native `smart-dns apply` сохранил identity GOST,
 его config и выбранный охват; итоговый `status` — `matches`, policy Git — `synced`.
 Все 24 защищённых контейнера, admission и service rules сохранены.
@@ -236,12 +248,10 @@ HAProxy; изменён штатный connector в compiler-owned config.
 Gemini HTTP200 с полной страницей, accounts302, корневой waa-pa404 и контрольный
 RealityScan HTTP200; Google TLS проверен. Это не проверка API waa-pa или ответа
 в чате. Прямой IPv6 для выбранных имён неактивен, глобальный IPv6 VPS не менялся.
-Телефонный SOCKS5-клиент может иметь более широкий охват, чем три выбранных имени.
-Следующий шаг — проверка отправки сообщения через Smart DNS с отключённым
-телефонным SOCKS5-клиентом и другими VPN; продуктовая приёмка остаётся незавершённой.
-Private evidence и согласованные rollback assets сохранены у оператора.
+Пользовательская проверка затем выявила оставшуюся ошибку 1060. Технический
+PASS трёх имён не означал успешной работы чата.
 
-Для ограниченного эксперимента `origin_proxy_all: true` направляет через тот же
+Постоянный режим `origin_proxy_all: true` направляет через тот же
 proxy весь website TLS/SNI, уже допущенный каталогом релея, включая suffix.
 Проверки ClientHello, разрешённых имён, исключений и собственных зон остаются
 у HAProxy; DNS-правила, Traefik labels и scope каталога не расширяются. Прямого
@@ -255,8 +265,25 @@ config коннектора при обычных ON/OFF/exclude/apply; ката
 Переключение режима требует native component cutover, как смена transport.
 Временный rollout должен иметь rollback: private inputs/source/bundle,
 guard от параллельных изменений и native systemd timer. Во время короткого
-эксперимента refresh timer можно остановить с обязательным возвратом после отката.
+эксперимента refresh timer можно остановить с обязательным возвратом после
+отката или принятия постоянного режима.
 Успех проверять отправкой сообщения, а не HTTP200 стартовой страницы.
+
+Приёмка общего SOCKS5-режима **2026-12-08**,
+[PR #31](https://github.com/Kwentin3/smart-dns/pull/31): установлен source
+`ef542c4`, CLI и refresh привязаны к нему; его tools/config совпадают с
+опубликованным merge `2944200`. Все 208 offline tests и обе проверки GitHub CI
+прошли. Fixture с фактическим compiler-output проверил HAProxy → GOST → SOCKS5,
+exact/suffix admission, отказ для запрещённого и исключённого имени и отсутствие
+прямого fallback при отказе upstream. В production подтверждены публичный TLS
+Gemini, Accounts и ранее прямого RealityScan, сохранение каталога, admission,
+service rules и всех 24 защищённых контейнеров. Последующий native `apply`
+сохранил identity/config GOST и общий режим; `status` — `matches`, findings пусты.
+Пользователь подтвердил ответ Gemini под аккаунтом только через Smart DNS,
+после чего явно выбрал постоянный общий режим. Native timer автоотката отменён,
+штатный `smart-dns-product-refresh.timer` снова active/enabled. Глобальный IPv6
+VPS не менялся. Private evidence и прежние settings/source/bundle сохранены
+для согласованного отката; policy rollback не переключает этот транспорт.
 
 Native источники: [SNI handler](https://gost.run/en/tutorials/protocols/sni/),
 [HTTP connector](https://gost.run/en/reference/connectors/http/),
