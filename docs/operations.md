@@ -9,8 +9,9 @@
 Их числа, ограничения и команды относятся к дате отчёта.
 [Текущий продуктовый остаток](product-goal.md) ведётся отдельно от технической приёмки.
 
-Публикация принятой политики в приватный Git включена и проверена **2026-11-09**;
-актуальные source bindings и её контракт приведены ниже. Исторические числа
+Публикация принятой политики в приватный Git включена и проверена **2026-11-09**.
+С **2026-12-08** добавлен узкий IPv6-выход Gemini; его настройки и контракт
+приведены ниже. Исторические числа
 остальных проверок относятся к дате соответствующего отчёта.
 
 ## Что работает и кому принадлежит
@@ -24,7 +25,8 @@
 - **DoT:** TCP/853 → HAProxy → AGH TLS/853. Сертификат base+wildcard AGH
   обслуживают Certbot, acme-dns и deploy hook; это отдельная цепочка от DoH.
 - **Выбранный сайт:** AGH возвращает relay IPv4; TLS/443 с исходным SNI →
-  разрешённый HostSNI общего edge → HAProxy → origin IPv4. Website TLS проходит
+  разрешённый HostSNI общего edge → HAProxy → origin IPv4 или явно выбранный
+  Gemini IPv6. Website TLS проходит
   насквозь. Сейчас HAProxy штатно разрешает origin через заданные DNS, проверяя
   публичный IPv4 по deny policy; старые fixed-origin lab-описания здесь неприменимы.
 - Обычные имена дают direct DNS. Для выбранных подавлены AAAA/HTTPS/SVCB;
@@ -40,7 +42,7 @@ DNS/TLS-проверка не доказывает полную функцию �
 
 | Владелец / проверенная версия | Источник истины и где искать |
 | --- | --- |
-| Оператор `smart-dns`, source `78d1514` | `/usr/local/bin/smart-dns` → `/opt/smart-dns/releases/policy-git-78d1514/source/tools/product.py`; тот же source использует существующая refresh service. Manifest `/opt/smart-dns/.local/deployment.json` задаёт пути inputs, releases, receipts, TLS, management и `policy_git` |
+| Оператор `smart-dns` | `/usr/local/bin/smart-dns` → установленный immutable source в `/opt/smart-dns/releases/`; тот же source использует существующая refresh service. Точные пути сверять по shortcut и `systemctl cat smart-dns-product-refresh.service`. Manifest `/opt/smart-dns/.local/deployment.json` задаёт пути inputs, releases, receipts, TLS, management и `policy_git` |
 | Локальные ON/OFF, ручные suffix, исключения, approved scope | Manifest `catalog`: сейчас `/opt/smart-dns/.local/policy/rules/pilot.json`. Ручная запись LemonFox сохранена после refresh |
 | Community discovery / GEO definitions | Manifest `registry` и `sources` в том же private `policy/rules/`; обновляемый Fancy `russia-fancy-geo`, прежний itdog — frozen local policy с provenance. Frozen часть сама не обновляется |
 | Приватная история политики, Git **2.30.2** | `policy_git.directory`: `/opt/smart-dns/.local/policy/rules`; отслеживаются только `pilot.json`, `registry.json`, `sources.json`. Remote/branch и author identity — native `.git/config`; выделенный SSH profile/key принадлежат service account и находятся вне Git |
@@ -64,6 +66,54 @@ native policy/relay, но не заменяет проверку образа AG
 соединения или загрузки чата. Начальные `timeout connect 5s`, `timeout client 60s`
 и `timeout server 60s` сохранены; DoT backend этот tunnel timeout не получает.
 Штатные apply/refresh сохраняют настройку при использовании нового source release.
+
+## IPv6-выход для Gemini
+
+Согласованный охват — только точные имена `gemini.google.com`,
+`accounts.google.com` и `waa-pa.clients6.google.com`. Их native DNS-ответ
+по-прежнему указывает на relay IPv4; HAProxy выбирает origin IPv6 по SNI.
+IPv6 на устройстве или домашнем роутере для этого не нужен. Остальные имена
+продолжают использовать прежний origin IPv4, включая его защитные проверки.
+
+Два поля canonical private settings включают этот режим:
+
+- `origin_ipv6_domains`: список уникальных точных имён в лексикографическом
+  порядке, для которых выбирается IPv6,
+  когда они входят в действующую разрешённую политику. Этот список сам не
+  разрешает маршрутизацию. Native OFF и исключения отключают соответствующий
+  IPv6-маршрут; собственные зоны и некорректные имена отвергаются генератором.
+- `own_public_ipv6`: непустой список собственных публичных IPv6 VPS, которые
+  запрещены как origin. При смене адресов VPS список нужно обновить.
+
+Пустой `origin_ipv6_domains` сохраняет прежнее IPv4-поведение. Непустой список
+требует существующий `origin_dns`; HAProxy получает адреса через штатный
+`do-resolve`, без фиксированных AAAA и отдельного процесса обновления. Для
+выбранных имён разрешён только публичный IPv6; специальные диапазоны и свои
+адреса отвергаются. Ошибка DNS или отсутствие подходящего IPv6 закрывает
+соединение. Автоматический IPv4 fallback и общий IPv6-приоритет здесь не реализованы.
+
+Compose добавляет только `relay` отдельную IPv6-only bridge-сеть
+`smart-dns_ipv6` с ULA `fd7c:8a40:53::/64` и native NAT. На VPS должен быть
+рабочий публичный IPv6-маршрут; фактический выход проверяется из network
+namespace релея. Общие `edge`, DNS-сеть, Traefik, AGH, TLS passthrough и
+лимиты контейнеров сохраняются. IPv6 forwarding и NAT этой bridge-сети
+обслуживает Docker; для неё не нужен перезапуск daemon.
+
+Первое включение меняет инфраструктуру Compose. Его выполняют как отдельный
+согласованный component cutover: сохранить предыдущие source, settings и
+bundle; подготовить новый bundle штатным генератором; проверить `haproxy -c`
+на locked image; переключить только relay через native Compose; синхронно
+обновить canonical settings, CLI и refresh source bindings. Обычный
+`smart-dns apply` намеренно не является установщиком новой сети. После
+переключения обязательны native `matches`, проверка сохранения политики и
+клиентов, TLS по обычному маршруту и последующий штатный apply тем же source.
+
+Проверенный временный пилот использовал фиксированные адреса и Compose
+override; пользователь подтвердил работу Gemini под своим аккаунтом.
+Постоянная конфигурация заменяет пилот native DNS resolution. После её
+приёмки временные override, сеть и timer автоотката убираются. Для возврата
+инфраструктуры нужны согласованные прежние settings/source/bundle; один
+policy rollback не отключает эту сеть и не меняет origin family.
 
 AGH/relay pinned references находятся в [image lock](../config/images.lock.json)
 и effective Compose; сверять также running image ID/RepoDigest. `edge` в lock —
