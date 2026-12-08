@@ -33,10 +33,11 @@
 - **DoT:** TCP/853 → HAProxy → AGH TLS/853. Сертификат base+wildcard AGH
   обслуживают Certbot, acme-dns и deploy hook; это отдельная цепочка от DoH.
 - **Выбранный сайт:** AGH возвращает relay IPv4; TLS/443 с исходным SNI →
-  разрешённый HostSNI общего edge → HAProxy → origin IPv4 или явно выбранный
-  Gemini IPv6. Website TLS проходит
-  насквозь. Сейчас HAProxy штатно разрешает origin через заданные DNS, проверяя
-  публичный IPv4 по deny policy; старые fixed-origin lab-описания здесь неприменимы.
+  разрешённый HostSNI общего edge → HAProxy → GOST → внешний SOCKS5 → сайт.
+  Это текущий общий proxy-режим. Website TLS проходит насквозь, имя сайта
+  разрешает внешний proxy. При выключенном общем режиме возможны точный proxy-
+  список и прямой origin IPv4/выбранный IPv6; прямой IPv4 проверяется по deny
+  policy. Старые fixed-origin lab-описания здесь неприменимы.
 - Обычные имена дают direct DNS. Для выбранных подавлены AAAA/HTTPS/SVCB;
   suffix охватывает корень и поддомены. Plain recursive DNS наружу не опубликован.
   Публичный UDP/TCP 53 занят **authoritative acme-dns**, только challenge namespace.
@@ -56,7 +57,7 @@ DNS/TLS-проверка не доказывает полную функцию �
 | Приватная история политики, Git **2.30.2** | `policy_git.directory`: `/opt/smart-dns/.local/policy/rules`; отслеживаются только `pilot.json`, `registry.json`, `sources.json`. Remote/branch и author identity — native `.git/config`; выделенный SSH profile/key принадлежат service account и находятся вне Git |
 | AGH **0.107.80** | Writable `/opt/smart-dns/runtime/agh-conf/AdGuardHome.yaml`: актуальные клиенты/отзывы, admin, effective rules; bootstrap `settings.client_ids` не заменяет этот owner. Work directory — tmpfs, durable history там нет; query log/statistics отключены |
 | HAProxy **3.2.26-alpine** | Actual generation из `smart-dns status`: её `compose.production.json`, `haproxy.cfg`, `denied-v4.txt`, `snapshot.json` и `inputs/`. Relay работает из архива product-releases, AGH — из `/opt/smart-dns/runtime/compose.production.json`; это разные действующие Compose paths |
-| GOST **3.3.3**, opt-in включён для Gemini | Compiler-owned `gost.json` в принятом bundle; upstream metadata — private settings `origin_proxy`. Credentials — отдельный root-owned `0600` файл `auth_file`, вне Git и архивов поколений |
+| GOST **3.3.3**, включён для всего допущенного каталога | Compiler-owned `gost.json` в actual bundle; upstream metadata и `origin_proxy_all` — private settings. Credentials — отдельный root-owned `0600` файл `auth_file`, вне Git и архивов поколений; mount read-only. Публичных портов нет; pinned image — `config/images.lock.json` |
 | Общий Traefik **3.6.25** | Native platform Compose `/opt/platform/traefik/compose.platform-edge.yml` с ingress overlay и `/opt/smart-dns/runtime/edge.override.json`. Полный текущий набор `-f` брать из container labels, включая env и внешние сети; не запускать по одному base-файлу |
 | AGH TLS / Certbot **1.12.0** | `/opt/smart-dns/tls`; соответствующая lineage в `/etc/letsencrypt/{live,archive,renewal,accounts}`. Пароль admin — manifest `admin_password_file`, сейчас `/opt/smart-dns/runtime/admin-password`; не выводить его в терминал/отчёт |
 | acme-dns **2.0.2**, client **0.3** | Unit `smart-dns-acme.service`; config `/etc/smart-dns/acme-dns.cfg`; SQLite `/var/lib/smart-dns-acme/acme-dns.db`; отдельные credentials `/etc/acmedns/clientstorage.json`; binaries `/usr/local/lib/smart-dns-acme/`. Registration штатно закрыта, API только loopback |
@@ -76,7 +77,30 @@ native policy/relay, но не заменяет проверку образа AG
 и `timeout server 60s` сохранены; DoT backend этот tunnel timeout не получает.
 Штатные apply/refresh сохраняют настройку при использовании нового source release.
 
+## Инфраструктура и внешние зависимости
+
+- Linux VPS с публичным IPv4, Docker Compose и systemd. Поддерживать три
+  контейнера Smart DNS (`dns`, `relay`, `proxy`) и существующий общий Traefik.
+  Из публичных портов нужны TCP/443, TCP/853 и UDP/TCP 53 для authoritative
+  acme-dns; management остаётся на loopback. SSH — доверенный операторский путь.
+- Домен, DNS-зона и доступ к её панели: resolver records и делегирование
+  challenge namespace. Certbot, acme-dns, credentials DNS-01 и native hooks
+  обеспечивают продление сертификата DoT; DoH обслуживает общий Traefik.
+- Действующий внешний SOCKS5 endpoint, его учётная запись и доступ VPS к нему.
+  В общем режиме от него зависят все допущенные website-соединения. Прямой
+  IPv6 VPS сохранён для прежнего режима, но текущий proxy-выход его не использует.
+- Публичный source-репозиторий, отдельный приватный policy Git, доступ service
+  account и community GEO-источники. Native refresh timer обновляет политику;
+  обновления программных компонентов выполняются отдельно оператором.
+- Защищённая независимая копия private recovery-комплекта из раздела
+  [восстановления](#что-хранить-вне-vps-и-как-восстанавливать-установку).
+  Наличие такой копии и полное восстановление на новом VPS пока не проверены;
+  одного публичного Git и server-local rollback недостаточно.
+
 ## IPv6-выход для Gemini
+
+Это сохранённый прямой режим. При текущем `origin_proxy_all: true` он неактивен;
+IPv6 VPS не определяет семейство адресов на выходе внешнего SOCKS5.
 
 Согласованный охват — только точные имена `gemini.google.com`,
 `accounts.google.com` и `waa-pa.clients6.google.com`. Их native DNS-ответ
